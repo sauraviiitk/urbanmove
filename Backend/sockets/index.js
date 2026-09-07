@@ -63,11 +63,11 @@ function initsocket(server) {
 
   ioInstance.on("connection", (socket) => {
 
-    console.log(`🔌 New real-time handshake established: ${socket.id} (Role: ${socket.role})`);
+    console.log(`New real-time handshake established: ${socket.id} (Role: ${socket.role})`);
 
     if (socket.userId) {
       socket.join(socket.userId.toString());
-      console.log(`📡 Socket ${socket.id} automatically joined its user room ${socket.userId}`);
+      console.log(`Socket ${socket.id} automatically joined its user room ${socket.userId}`);
     }
 
     socket.on("join:room", (data) => {
@@ -77,7 +77,7 @@ function initsocket(server) {
         socket.join(data.roomId.toString());
 
         console.log(
-          `📡 Socket ${socket.id} joined room ${data.roomId}`
+          `Socket ${socket.id} joined room ${data.roomId}`
         );
       }
     });
@@ -90,10 +90,9 @@ function initsocket(server) {
     });
 
     socket.on("disconnect", () => {
-      console.log(`❌ Handshake disconnected: ${socket.id}`);
+      console.log(`Handshake disconnected: ${socket.id}`);
     });
 
-    // Register driver handlers
     driverHandler(ioInstance, socket);
   });
 
