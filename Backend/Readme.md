@@ -244,6 +244,54 @@ Controllers should return consistent JSON shapes for easier client handling.
 
 ---
 
+## Ride lifecycle & transaction safety
+
+### Status flow
+
+```
+PENDING ──accept──> ACCEPTED ──arrive──> ARRIVED ──start (OTP)──> ONGOING ──end──> COMPLETED
+   │                   │                    │
+   └───────────────────┴──── cancel ────────┴──> CANCELLED
+```
+
+| Endpoint | Who | Allowed from | Moves to |
+|---|---|---|---|
+| `POST /api/ride/request` | passenger | — | `PENDING` |
+| `POST /api/ride/accept` | captain | `PENDING` | `ACCEPTED` |
+| `POST /api/ride/arrive` | captain | `ACCEPTED` | `ARRIVED` |
+| `POST /api/ride/start` | captain (with OTP) | `ACCEPTED`, `ARRIVED` | `ONGOING` |
+| `POST /api/ride/end` | captain | `ONGOING` | `COMPLETED` |
+| `POST /api/ride/cancel/:id` | passenger | `PENDING`, `ACCEPTED`, `ARRIVED` | `CANCELLED` |
+| `POST /api/ride/cancel-by-request/:requestId` | passenger | `PENDING`, `ACCEPTED`, `ARRIVED` | `CANCELLED` |
+
+### Atomic state transitions
+
+Every status change is a single conditional `findOneAndUpdate`: the filter holds the
+allowed "from" statuses (plus ownership, and the OTP for `start`), so checking and
+writing happen in one database operation. Concurrent requests can therefore never
+leave a ride in an inconsistent state, for example:
+
+- a passenger cancel racing a captain's OTP start can't mark an `ONGOING` ride `CANCELLED`;
+- two `/end` calls (double tap or retry) can't both complete the same ride.
+
+When the update matches nothing, the ride is re-read only to choose the right error.
+
+### Idempotent retries
+
+| Request | Already in target state | Response |
+|---|---|---|
+| cancel | `CANCELLED` | 200, no event re-broadcast |
+| start | `ONGOING` | 200 `"Ride already started"` |
+| end | `COMPLETED` | 200 `"Ride already completed"` |
+
+### Status codes
+
+- `400` — missing or invalid `rideId` / OTP, or wrong OTP
+- `404` — ride not found or not owned by the caller
+- `409` — ride is in a status that doesn't allow this transition
+
+---
+
 ## Useful commands
 
 ```bash

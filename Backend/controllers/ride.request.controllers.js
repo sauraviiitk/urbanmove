@@ -76,10 +76,10 @@ exports.cancelRide = async (req, res, next) => {
         console.log(id);
         const passengerId = req.user._id;
 
-        const result = await rideService.cancelRide({ rideId: id, passengerId });
-        const ride = result?.ride || result;
+        const { ride, changed } = await rideService.cancelRide({ rideId: id, passengerId });
 
-        if (ride) {
+        // Only notify on a real state change; an idempotent retry must not re-broadcast.
+        if (ride && changed) {
             const io = req.app.get("io");
             if (io) {
                 io.emit("ride:cancelled", { rideId: ride._id });
@@ -114,7 +114,7 @@ exports.cancelRideByRequest = async (req, res, next) => {
 
         const ride = result?.ride || null;
 
-        if (ride) {
+        if (ride && result.changed) {
             const io = req.app.get("io");
             if (io) {
                 io.emit("ride:cancelled", { rideId: ride._id });

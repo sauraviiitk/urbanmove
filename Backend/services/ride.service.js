@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Ride = require("../models/ride.model");
 const { getDistanceAndETA } = require("./map.service");
 const { calculateFare } = require("./price.service");
@@ -91,23 +92,31 @@ const crypto = require("crypto");
   return { ride, nearbySocketIds };
 };
 
+// Statuses from which a passenger may still cancel.
+const CANCELLABLE_STATUSES = ["PENDING", "ACCEPTED", "ARRIVED"];
+
+/**
+ * Atomically cancels a ride. The status check and the write happen in one
+ * findOneAndUpdate, so a concurrent start/complete by the captain can never be
+ * overwritten with CANCELLED.
+ * Returns { ride, changed }: changed=false means it was already cancelled (idempotent retry).
+ */
 exports.cancelRide = async ({ rideId, passengerId }) => {
     if (!rideId) throw new Error("RIDE_ID_REQUIRED");
+    if (!mongoose.isValidObjectId(rideId)) throw new Error("RIDE_NOT_FOUND");
 
-    const rideCheck = await Ride.findOne({ _id: rideId, passengerId });
-    if (!rideCheck) throw new Error("RIDE_NOT_FOUND");
-
-    if (rideCheck.status === 'COMPLETED' || rideCheck.status === 'ONGOING') {
-        throw new Error("RIDE_NOT_CANCELLABLE");
-    }
-
-    const ride = await Ride.findByIdAndUpdate(
-        rideId,
-        { $set: { status: 'CANCELLED' } },
-        { new: true, runValidators: false }
+    const ride = await Ride.findOneAndUpdate(
+        { _id: rideId, passengerId, status: { $in: CANCELLABLE_STATUSES } },
+        { $set: { status: "CANCELLED" } },
+        { new: true }
     );
+    if (ride) return { ride, changed: true };
 
-    return ride;
+    // Update matched nothing: work out why.
+    const existing = await Ride.findOne({ _id: rideId, passengerId });
+    if (!existing) throw new Error("RIDE_NOT_FOUND");
+    if (existing.status === "CANCELLED") return { ride: existing, changed: false };
+    throw new Error("RIDE_NOT_CANCELLABLE");
 };
 
 exports.getCaptainActiveRide = async (captainId) => {
@@ -125,14 +134,18 @@ exports.getCaptainActiveRide = async (captainId) => {
 exports.cancelRideByRequestId = async ({ clientRequestId, passengerId }) => {
     if (!clientRequestId) throw new Error("CLIENT_REQUEST_ID_REQUIRED");
 
+    // Atomic conditional cancel (same reasoning as cancelRide).
+    const cancelled = await Ride.findOneAndUpdate(
+        { clientRequestId, passengerId, status: { $in: CANCELLABLE_STATUSES } },
+        { $set: { status: "CANCELLED" } },
+        { new: true }
+    );
+    if (cancelled) return { ride: cancelled, changed: true };
+
     const ride = await Ride.findOne({ clientRequestId, passengerId });
-    
     if (ride) {
-        if (ride.status === 'PENDING' || ride.status === 'ACCEPTED') {
-            ride.status = 'CANCELLED';
-            await ride.save();
-        }
-        return { ride };
+        // Exists but already past the cancellable window (or already cancelled): leave it alone.
+        return { ride, changed: false };
     }
 
     pendingAborts.add(clientRequestId);

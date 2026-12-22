@@ -1,4 +1,5 @@
-const Ride = require("../models/ride.model"); 
+const mongoose = require("mongoose");
+const Ride = require("../models/ride.model");
 const User = require("../models/user.model");
 const Captain = require("../models/captain.model");
 const redis = require("../config/redis.config");
@@ -178,24 +179,38 @@ exports.startRide = async (req, res) => {
     return res.status(401).json({ success: false, message: "Unauthorized." });
   }
 
+  if (!mongoose.isValidObjectId(rideId) || otp === undefined || otp === null || otp === "") {
+    return res.status(400).json({ success: false, message: "rideId and otp are required." });
+  }
+
   try {
-    // Explicitly select OTP for verification
-    const ride = await Ride.findOne({ _id: rideId, captainId: captainUser._id }).select('+otp').populate("passengerId", "socketId _id");
+    // Atomic: status, ownership and OTP are verified in the same write that flips the
+    // status, so a concurrent passenger cancel can't be overwritten (and vice versa).
+    const ride = await Ride.findOneAndUpdate(
+      {
+        _id: rideId,
+        captainId: captainUser._id,
+        status: { $in: ["ACCEPTED", "ARRIVED"] },
+        otp: String(otp).trim()
+      },
+      { $set: { status: "ONGOING" } },
+      { new: true }
+    ).populate("passengerId", "_id");
 
     if (!ride) {
-      return res.status(404).json({ success: false, message: "Ride not found." });
-    }
-    
-    if (ride.status !== "ACCEPTED" && ride.status !== "ARRIVED") {
-      return res.status(400).json({ success: false, message: "Ride cannot be started from this status." });
-    }
-
-    if (ride.otp !== otp) {
+      const existing = await Ride.findOne({ _id: rideId, captainId: captainUser._id });
+      if (!existing) {
+        return res.status(404).json({ success: false, message: "Ride not found." });
+      }
+      if (existing.status === "ONGOING") {
+        // Idempotent retry (e.g. first response was lost on the network).
+        return res.status(200).json({ success: true, message: "Ride already started", ride: existing });
+      }
+      if (existing.status !== "ACCEPTED" && existing.status !== "ARRIVED") {
+        return res.status(409).json({ success: false, message: `Ride cannot be started from status ${existing.status}.` });
+      }
       return res.status(400).json({ success: false, message: "Invalid OTP." });
     }
-
-    ride.status = "ONGOING";
-    await ride.save();
 
     const io = req.app.get("io");
     if (io) {
@@ -222,19 +237,30 @@ exports.endRide = async (req, res) => {
     return res.status(401).json({ success: false, message: "Unauthorized." });
   }
 
+  if (!mongoose.isValidObjectId(rideId)) {
+    return res.status(400).json({ success: false, message: "Valid rideId is required." });
+  }
+
   try {
-    const ride = await Ride.findOne({ _id: rideId, captainId: captainUser._id }).populate("passengerId", "socketId _id");
+    // Atomic: only one request can move ONGOING -> COMPLETED. Two concurrent /end calls
+    // (double tap, retry) can no longer both "complete" the ride.
+    const ride = await Ride.findOneAndUpdate(
+      { _id: rideId, captainId: captainUser._id, status: "ONGOING" },
+      { $set: { status: "COMPLETED" } },
+      { new: true }
+    ).populate("passengerId", "_id");
 
     if (!ride) {
-      return res.status(404).json({ success: false, message: "Ride not found." });
+      const existing = await Ride.findOne({ _id: rideId, captainId: captainUser._id });
+      if (!existing) {
+        return res.status(404).json({ success: false, message: "Ride not found." });
+      }
+      if (existing.status === "COMPLETED") {
+        // Idempotent retry: report success, but don't re-emit events.
+        return res.status(200).json({ success: true, message: "Ride already completed", ride: existing });
+      }
+      return res.status(409).json({ success: false, message: `Ride is not ongoing (status: ${existing.status}).` });
     }
-    
-    if (ride.status !== "ONGOING") {
-      return res.status(400).json({ success: false, message: "Ride is not ongoing." });
-    }
-
-    ride.status = "COMPLETED";
-    await ride.save();
 
     const io = req.app.get("io");
     if (io) {
