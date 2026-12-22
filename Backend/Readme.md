@@ -302,9 +302,21 @@ cover them. The status checks in `/request` and `/accept` still block those pass
 
 | Request | Already in target state | Response |
 |---|---|---|
+| accept | assigned to the same captain | 200 `"Ride already assigned to you."` |
 | cancel | `CANCELLED` | 200, no event re-broadcast |
 | start | `ONGOING` | 200 `"Ride already started"` |
 | end | `COMPLETED` | 200 `"Ride already completed"` |
+
+If the same captain sends a second accept while the first is still running, it gets
+`409 ACCEPT_IN_PROGRESS`, not the "another captain took it" error.
+
+### Accept: commit first, then side effects
+
+`/accept` runs in two phases. Phase 1 (busy check, Redis lock, conditional update) is
+the transaction, and only errors there are reported as failures. Once the ride is
+assigned, socket notifications are best-effort: if they fail the error is logged, the
+captain still gets `200`, and the passenger sees the ride on the next `/active` poll.
+Ride history is derived from the `Ride` collection, so nothing else is written on accept.
 
 ### Status codes
 

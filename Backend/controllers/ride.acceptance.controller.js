@@ -1,8 +1,24 @@
 const mongoose = require("mongoose");
 const Ride = require("../models/ride.model");
-const User = require("../models/user.model");
-const Captain = require("../models/captain.model");
 const redis = require("../config/redis.config");
+
+const CAPTAIN_ACTIVE_STATUSES = ["ACCEPTED", "ARRIVED", "ONGOING"];
+
+const busyResponse = (res) => res.status(409).json({
+  success: false,
+  code: "CAPTAIN_HAS_ACTIVE_RIDE",
+  message: "You already have an active ride. Complete it before accepting another."
+});
+
+// What the captain sees about an accepted ride (never includes the OTP).
+const captainRideView = (ride, captain) => ({
+  _id: ride._id,
+  status: ride.status,
+  fare: ride.fare,
+  pickup: ride.pickup,
+  destination: ride.destination,
+  captain
+});
 
 exports.acceptRide = async (req, res) => {
   const { rideId } = req.body;
@@ -35,32 +51,51 @@ exports.acceptRide = async (req, res) => {
   const lockKey = `lock:ride:${rideId}`;
   let lockAcquired = false;
 
+  const captainInfo = { name: captainName, phone: captainPhone };
+  let updatedRide;
+
+  // ---- Phase 1: the transaction. Errors here mean the ride was NOT assigned. ----
   try {
-    // Fast-path friendly error; the unique index on captainId is the real guarantee.
-    const busy = await Ride.exists({
+    const current = await Ride.findOne({
       captainId,
-      status: { $in: ["ACCEPTED", "ARRIVED", "ONGOING"] }
+      status: { $in: CAPTAIN_ACTIVE_STATUSES }
     });
-    if (busy) {
-      return res.status(409).json({
-        success: false,
-        code: "CAPTAIN_HAS_ACTIVE_RIDE",
-        message: "You already have an active ride. Complete it before accepting another."
-      });
+    if (current) {
+      // Retry of an accept that already succeeded (lost response, double tap):
+      // the ride is theirs, so say so instead of reporting an error.
+      if (String(current._id) === String(rideId)) {
+        return res.status(200).json({
+          success: true,
+          message: "Ride already assigned to you.",
+          ride: captainRideView(current, captainInfo)
+        });
+      }
+      // Fast-path friendly error; the unique index on captainId is the real guarantee.
+      return busyResponse(res);
     }
 
     const acquireLock = await redis.set(lockKey, captainId.toString(), "NX", "EX", 15);
 
     if (!acquireLock) {
+      const holder = await redis.get(lockKey);
+      if (holder === captainId.toString()) {
+        // Same captain's other request is mid-flight; it will report the outcome.
+        return res.status(409).json({
+          success: false,
+          code: "ACCEPT_IN_PROGRESS",
+          message: "Your acceptance for this ride is already being processed."
+        });
+      }
       console.warn(`Redis Lock Blocked: Captain ${captainId} denied access to Ride ${rideId}`);
       return res.status(409).json({
         success: false,
+        code: "RIDE_TAKEN",
         message: "Too slow! Another captain has already accepted this ride request."
       });
     }
     lockAcquired = true;
 
-    const updatedRide = await Ride.findOneAndUpdate(
+    updatedRide = await Ride.findOneAndUpdate(
       { 
         _id: rideId, 
         status: "PENDING" 
@@ -72,81 +107,17 @@ exports.acceptRide = async (req, res) => {
         }
       },
       { new: true }
-    ).select('+otp').populate("passengerId", "firstname lastname phone socketId"); 
+    ).select('+otp'); // passengerId stays an ObjectId: only needed for the socket room
 
     if (!updatedRide) {
       await redis.del(lockKey);
+      lockAcquired = false;
       return res.status(409).json({
         success: false,
+        code: "RIDE_NOT_PENDING",
         message: "This ride transaction is no longer active or pending."
       });
     }
-
-    console.log(`Dual-Lock Verified. Ride ${rideId} committed cleanly to Captain: ${captainId}`);
-
-    // Add to History
-    if (updatedRide.passengerId) {
-      await User.findByIdAndUpdate(updatedRide.passengerId._id || updatedRide.passengerId, {
-        $addToSet: { history: updatedRide._id }
-      });
-    }
-    await Captain.findByIdAndUpdate(captainId, {
-      $addToSet: { history: updatedRide._id }
-    });
-
-    const io = req.app ? req.app.get("io") : null;
-
-    if (io && typeof io.to === "function") {
-      const payload = {
-        message: "Your driver is heading your way!",
-        ride: {
-          _id: updatedRide._id,
-          status: updatedRide.status,
-          fare: updatedRide.fare,
-          pickup: updatedRide.pickup,
-          destination: updatedRide.destination,
-          otp: updatedRide.otp, // Sent to passenger
-          captain: { 
-            name: captainName, 
-            phone: captainPhone 
-          }
-        }
-      };
-
-      if (updatedRide.passengerId && updatedRide.passengerId.socketId) {
-        io.to(updatedRide.passengerId.socketId).emit("ride:accepted", payload);
-      }
-
-      const passengerRoomId = updatedRide.passengerId?._id || updatedRide.passengerId;
-      if (passengerRoomId) {
-        const roomName = passengerRoomId.toString();
-        const roomSockets = io.sockets.adapter.rooms.get(roomName);
-        console.log(`EMITTING ride:accepted to room: ${roomName}. Sockets in room:`, roomSockets ? Array.from(roomSockets) : "NONE");
-        io.to(roomName).emit("ride:accepted", payload);
-      }
-
-      io.emit("ride:confirmed", { rideId: updatedRide._id });
-      console.log("SUCCESS: Real-time passenger alerts executed successfully via WebSockets!");
-    } else {
-      console.error("CRITICAL SOCKET ERROR: Could not resolve 'io' instance matrix.");
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: "Ride secured successfully.",
-      ride: {
-        _id: updatedRide._id,
-        status: updatedRide.status,
-        fare: updatedRide.fare,
-        pickup: updatedRide.pickup,
-        destination: updatedRide.destination,
-        captain: {
-          name: captainName,
-          phone: captainPhone
-        }
-      }
-    });
-
   } catch (error) {
     // Release the ride lock so another captain can take this ride, but only if this
     // request holds it; otherwise we'd delete another captain's lock.
@@ -166,6 +137,40 @@ exports.acceptRide = async (req, res) => {
     console.error("Critical exception inside Ride Acceptance Pipeline:", error.message);
     return res.status(500).json({ success: false, error: error.message });
   }
+
+  // ---- Phase 2: the ride IS committed to this captain. ----
+  // Nothing below may turn this into an error response: a failed side effect must
+  // never tell the captain "failed" for a ride that is actually theirs.
+  // (Ride history is not written here: both history endpoints query the Ride
+  // collection directly, so the old User/Captain `history` $addToSet writes were
+  // unused and only added a failure point after the commit.)
+  console.log(`Ride ${rideId} committed to captain ${captainId}`);
+
+  try {
+    const io = req.app ? req.app.get("io") : null;
+    if (io && typeof io.to === "function") {
+      if (updatedRide.passengerId) {
+        io.to(updatedRide.passengerId.toString()).emit("ride:accepted", {
+          message: "Your driver is heading your way!",
+          ride: {
+            ...captainRideView(updatedRide, captainInfo),
+            otp: updatedRide.otp // passenger only
+          }
+        });
+      }
+      io.emit("ride:confirmed", { rideId: updatedRide._id });
+    } else {
+      console.error("Socket server unavailable; passenger will see the ride on next /active poll.");
+    }
+  } catch (notifyError) {
+    console.error(`Ride ${rideId} accepted but notification failed:`, notifyError.message);
+  }
+
+  return res.status(200).json({
+    success: true,
+    message: "Ride secured successfully.",
+    ride: captainRideView(updatedRide, captainInfo)
+  });
 };
 
 exports.arrivedAtPickup = async (req, res) => {
