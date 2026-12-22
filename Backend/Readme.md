@@ -314,8 +314,8 @@ passenger forever. Three things enforce this:
 - **Accept guard:** `/accept` only matches rides newer than the timeout, so a captain
   can't take a request the passenger was just told expired.
 
-On expiry the passenger's room receives `ride:expired` (`{ rideId, message }`), and
-`ride:cancelled` is sent so captains drop the request card.
+On expiry the passenger's room receives `ride:expired` (`{ rideId, message }`), and the
+captains it was offered to receive `ride:cancelled` so they drop the request card.
 
 Passenger cancels set `cancelReason: "PASSENGER"`.
 
@@ -328,13 +328,20 @@ cancels before the response arrives, the client calls
 Whichever order the two requests run in, the ride ends up `CANCELLED` and never stays
 `PENDING`.
 
-The abort marker currently lives in process memory, so this only holds when both
-requests reach the same server instance.
+The abort marker is stored in Redis (`ride:abort:<passengerId>:<clientRequestId>`,
+120 s TTL), so this works when the two requests reach different server instances. It
+is keyed by passenger, so one user can't abort another user's request. If Redis is
+unavailable the abort may be missed, and the ride then expires like any unaccepted
+request.
+
+`clientRequestId` must be 8–100 characters from `A-Z a-z 0-9 - _`.
 
 ### Idempotent retries
 
 | Request | Already in target state | Response |
 |---|---|---|
+| request (same `clientRequestId`) | ride already created | 200 with the same ride, `replayed: true`, no new offers |
+| request (same `clientRequestId`) | that ride was cancelled | 200 `cancelled: true` |
 | accept | assigned to the same captain | 200 `"Ride already assigned to you."` |
 | cancel | `CANCELLED` | 200, no event re-broadcast |
 | start | `ONGOING` | 200 `"Ride already started"` |
@@ -350,12 +357,76 @@ the transaction, and only errors there are reported as failures. Once the ride i
 assigned, socket notifications are best-effort: if they fail the error is logged, the
 captain still gets `200`, and the passenger sees the ride on the next `/active` poll.
 Ride history is derived from the `Ride` collection, so nothing else is written on accept.
+`/arrive`, `/start` and `/end` follow the same rule: passenger notifications after the
+status change are best-effort.
+
+### OTP protection
+
+- The OTP is only ever sent to the passenger (`/request`, `/active`, `ride:accepted`).
+  Captain-facing responses (`/accept`, `/captain/active`, `ride:started`) never include it,
+  so a ride can only start with the code the passenger reads out.
+- `/start` allows **5 attempts per ride per captain**, then answers
+  `429 OTP_ATTEMPTS_EXCEEDED` for 15 minutes. The counter is per captain so another
+  captain can't lock out the assigned one, and it resets on success. If Redis is down the
+  limit is skipped (fail-open) and the error is logged.
+
+### Notifications go only to the captains concerned
+
+When a ride is created, the ids of the captains it was offered to are stored on the ride
+(`offeredCaptainIds`, hidden by default). `ride:request`, `ride:confirmed` and
+`ride:cancelled` go only to those captains plus the assigned one, via each captain's
+personal room (named after their id, joined on connect), instead of `io.emit` to every
+connected socket.
+
+Matching takes one query for busy captains and one Redis `MGET` for live sockets, instead
+of two round-trips per captain. If matching fails, the ride is still created with no
+offers, and it expires if nobody accepts.
+
+### Captain presence
+
+- `driver:socket:<captainId>` has a **90 s TTL** that is refreshed by every
+  `driver:location:update` (the app sends one every 3 s). A crashed server or killed app
+  stops being matched within 90 s (previously 24 h).
+- Captains found near a pickup without a live socket key are removed from `drivers:online`.
+- On disconnect, the presence key and geo entry are removed **only if they still belong to
+  that socket** (atomic Lua compare-and-delete), so a reconnect race can't take a
+  connected captain offline.
+
+### Socket rooms and authorization
+
+- Sockets authenticate with their JWT, and blacklisted (logged-out) tokens are refused.
+  Sockets without a valid token can connect but can't join rooms or send ride events.
+- Each user's socket joins a personal room named after their id, which only the server
+  can target.
+- A ride room (named after the ride id) can only be joined by that ride's passenger or
+  assigned captain, and only while the ride is `ACCEPTED`/`ARRIVED`/`ONGOING`. On accept
+  the server joins both parties itself. Clients re-join after reconnecting with
+  `join:room`, which is checked against the database. Denied joins get `room:denied`.
+- `user:location:update` (passenger) and `driver:location:update` with `rideId` (captain)
+  are only relayed to a ride room the sender is authorized for.
+- When a ride ends or is cancelled, every socket is removed from its room.
+
+Running several server instances also needs a Socket.IO adapter (for example
+`@socket.io/redis-adapter`) so room events reach sockets on other instances.
+
+### Route protection
+
+`routes/ride.accept.js` imports `captainMiddleware` directly and fails at startup if it's
+missing. It used to fall back to a pass-through "emergency bypass" that served captain
+routes with no authentication.
+
+### Account deletion
+
+`DELETE /api/user/account` returns `409` while the passenger has an active ride, so a
+captain is never left assigned to a ride whose passenger no longer exists.
 
 ### Status codes
 
-- `400` — missing or invalid `rideId` / OTP, or wrong OTP
+- `400` — missing or invalid `rideId` / OTP / `clientRequestId` / location, or wrong OTP
 - `404` — ride not found or not owned by the caller
-- `409` — ride is in a status that doesn't allow this transition
+- `409` — ride is in a status that doesn't allow this transition, the caller already has
+  an active ride, or the `clientRequestId` belongs to another user
+- `429` — too many OTP attempts
 
 ---
 

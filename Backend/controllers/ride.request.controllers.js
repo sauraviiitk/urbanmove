@@ -1,25 +1,47 @@
 const rideService = require('../services/ride.service');
 
+/**
+ * Tells the captains concerned (those offered the ride, plus the assigned captain)
+ * that it was cancelled, then closes the ride's socket room. Best-effort.
+ */
+const notifyCancelled = async (req, ride) => {
+    const io = req.app.get("io");
+    await rideService.notifyRideCaptains(ride._id, "ride:cancelled", {
+        rideId: ride._id,
+        message: "The passenger cancelled this ride."
+    }, io);
+    rideService.closeRideRoom(ride._id, io);
+};
+
 exports.createRide = async (req, res, next) => {
     try {
-        console.log("req.user =", req.user);
-        const { pickup, destination, clientRequestId } = req.body;
+        const { pickup, destination, clientRequestId } = req.body || {};
         const passengerId = req.user._id;
 
-        const { ride, nearbySocketIds } = await rideService.createRide({
+        const { ride, offeredCaptainIds, replayed } = await rideService.createRide({
             passengerId,
             pickup,
             destination,
             clientRequestId,
         });
 
-        const io = req.app.get("io"); 
-        
-        const targetedCaptains = Array.isArray(nearbySocketIds) ? nearbySocketIds : [];
+        // A retried request returns the original ride; its offers already went out.
+        if (replayed) {
+            return res.status(200).json({
+                success: true,
+                replayed: true,
+                message: "Ride request already received.",
+                ride,
+            });
+        }
 
-        if (io && targetedCaptains.length > 0) {
-            targetedCaptains.forEach(socketId => {
-                io.to(socketId).emit("ride:request", {
+        // Best-effort: the ride exists now, so a socket failure must not fail the request.
+        try {
+            const io = req.app.get("io");
+            if (io && offeredCaptainIds.length > 0) {
+                // Each captain socket joins a room named after its captain id on connect,
+                // so this reaches every tab/reconnect of that captain.
+                io.to(offeredCaptainIds).emit("ride:request", {
                     _id: ride._id,
                     rideId: ride._id,
                     fare: ride.fare,
@@ -29,10 +51,10 @@ exports.createRide = async (req, res, next) => {
                     destination: ride.destination,
                     status: "PENDING"
                 });
-            });
-            console.log(`Broadcasted ride request ${ride._id} to ${targetedCaptains.length} nearby captain sockets.`);
-        } else {
-            console.log(`Socket layer warning: No nearby driver sockets found or IO engine unbound.`);
+            }
+            console.log(`Ride ${ride._id} offered to ${offeredCaptainIds.length} nearby captain(s).`);
+        } catch (notifyError) {
+            console.error(`Ride ${ride._id} created but offer broadcast failed:`, notifyError.message);
         }
 
         return res.status(201).json({
@@ -42,6 +64,24 @@ exports.createRide = async (req, res, next) => {
         });
 
     } catch (error) {
+        if (error.message === "INVALID_LOCATION") {
+            return res.status(400).json({
+                success: false,
+                message: "pickup and destination need numeric lat/lng in range and an address."
+            });
+        }
+        if (error.message === "INVALID_CLIENT_REQUEST_ID") {
+            return res.status(400).json({
+                success: false,
+                message: "clientRequestId must be 8-100 characters of letters, digits, '-' or '_'."
+            });
+        }
+        if (error.message === "CLIENT_REQUEST_ID_CONFLICT") {
+            return res.status(409).json({
+                success: false,
+                message: "This clientRequestId is already in use."
+            });
+        }
         if (error.message === "USER_HAS_ACTIVE_RIDE") {
             return res.status(409).json({
                 success: false,
@@ -63,27 +103,18 @@ exports.createRide = async (req, res, next) => {
 
 exports.cancelRide = async (req, res, next) => {
     try {
-        console.log("DEBUG: req.user inside cancelRide is ->", req.user);
-
         if (!req.user) {
-            return res.status(401).json({
-                success: false,
-                message: "Authentication failed. req.user is undefined! Check your middleware routing order."
-            });
+            return res.status(401).json({ success: false, message: "Unauthorized." });
         }
 
         const { id } = req.params;
-        console.log(id);
         const passengerId = req.user._id;
 
         const { ride, changed } = await rideService.cancelRide({ rideId: id, passengerId });
 
         // Only notify on a real state change; an idempotent retry must not re-broadcast.
         if (ride && changed) {
-            const io = req.app.get("io");
-            if (io) {
-                io.emit("ride:cancelled", { rideId: ride._id });
-            }
+            await notifyCancelled(req, ride);
         }
 
         return res.status(200).json({
@@ -115,10 +146,7 @@ exports.cancelRideByRequest = async (req, res, next) => {
         const ride = result?.ride || null;
 
         if (ride && result.changed) {
-            const io = req.app.get("io");
-            if (io) {
-                io.emit("ride:cancelled", { rideId: ride._id });
-            }
+            await notifyCancelled(req, ride);
         }
 
         return res.status(200).json({
@@ -127,10 +155,10 @@ exports.cancelRideByRequest = async (req, res, next) => {
             ride,
         });
     } catch (error) {
-        if (error.message === "CLIENT_REQUEST_ID_REQUIRED") {
+        if (error.message === "CLIENT_REQUEST_ID_REQUIRED" || error.message === "INVALID_CLIENT_REQUEST_ID") {
             return res.status(400).json({
                 success: false,
-                message: "requestId is required.",
+                message: "A valid requestId is required.",
             });
         }
 

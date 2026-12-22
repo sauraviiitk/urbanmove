@@ -49,6 +49,13 @@ const rideSchema = new mongoose.Schema({
         type: Number,
         required: true
     },
+    // Captains this request was offered to, so cancel/accept/expiry events go only to
+    // them instead of to every connected socket. Internal: not returned by default.
+    offeredCaptainIds: {
+        type: [mongoose.Schema.Types.ObjectId],
+        select: false,
+        default: undefined
+    },
     // Why a CANCELLED ride was cancelled.
     cancelReason: {
         type: String,
@@ -91,6 +98,11 @@ rideSchema.index(
 
 // Supports the stale-PENDING sweep: { status: 'PENDING', createdAt: { $lt: cutoff } }.
 rideSchema.index({ status: 1, createdAt: 1 });
+
+// Active-ride lookups and history pages ({ passengerId|captainId, status }, sorted by
+// createdAt). The unique indexes above are partial, so they can't serve these queries.
+rideSchema.index({ passengerId: 1, createdAt: -1 });
+rideSchema.index({ captainId: 1, createdAt: -1 });
 
 // Keep isActive in sync whenever status is written, so no caller has to remember it.
 rideSchema.pre('save', function () {

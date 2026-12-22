@@ -3,7 +3,21 @@ const Ride = require("../models/ride.model");
 const redis = require("../config/redis.config");
 const rideService = require("../services/ride.service");
 
-const CAPTAIN_ACTIVE_STATUSES = ["ACCEPTED", "ARRIVED", "ONGOING"];
+const CAPTAIN_ACTIVE_STATUSES = rideService.CAPTAIN_ACTIVE_STATUSES;
+
+const MAX_OTP_ATTEMPTS = 5;
+const OTP_LOCK_SECONDS = 15 * 60;
+
+// Sends an event to the passenger's room. Best-effort: the ride state is already
+// committed, so a socket failure must never turn the response into an error.
+const emitToPassenger = (req, ride, event, payload) => {
+  try {
+    const io = req.app ? req.app.get("io") : null;
+    if (io && ride.passengerId) io.to(ride.passengerId.toString()).emit(event, payload);
+  } catch (err) {
+    console.error(`Failed to emit ${event} for ride ${ride._id}:`, err.message);
+  }
+};
 
 const busyResponse = (res) => res.status(409).json({
   success: false,
@@ -162,7 +176,15 @@ exports.acceptRide = async (req, res) => {
           }
         });
       }
-      io.emit("ride:confirmed", { rideId: updatedRide._id });
+      // Put both parties' sockets in the ride room server-side, so live location sharing
+      // works without trusting a client-side join (clients re-join on reconnect via
+      // join:room, which checks they belong to the ride).
+      if (typeof io.in === "function") {
+        io.in(String(captainId)).socketsJoin(String(updatedRide._id));
+        if (updatedRide.passengerId) io.in(String(updatedRide.passengerId)).socketsJoin(String(updatedRide._id));
+      }
+      // Only the captains who were offered this ride need to drop their request card.
+      rideService.notifyRideCaptains(updatedRide._id, "ride:confirmed", { rideId: updatedRide._id }, io);
     } else {
       console.error("Socket server unavailable; passenger will see the ride on next /active poll.");
     }
@@ -185,27 +207,33 @@ exports.arrivedAtPickup = async (req, res) => {
     return res.status(401).json({ success: false, message: "Unauthorized." });
   }
 
+  if (!mongoose.isValidObjectId(rideId)) {
+    return res.status(400).json({ success: false, message: "Valid rideId is required." });
+  }
+
   try {
     const ride = await Ride.findOneAndUpdate(
       { _id: rideId, captainId: captainUser._id, status: "ACCEPTED" },
       { $set: { status: "ARRIVED" } },
       { new: true }
-    ).populate("passengerId", "socketId _id");
+    );
 
     if (!ride) {
-      return res.status(400).json({ success: false, message: "Ride not found or invalid status." });
+      const existing = await Ride.findOne({ _id: rideId, captainId: captainUser._id });
+      if (!existing) {
+        return res.status(404).json({ success: false, message: "Ride not found." });
+      }
+      if (existing.status === "ARRIVED") {
+        // Idempotent retry.
+        return res.status(200).json({ success: true, message: "Already arrived at pickup", ride: existing });
+      }
+      return res.status(409).json({ success: false, message: `Cannot mark arrived from status ${existing.status}.` });
     }
 
-    const io = req.app.get("io");
-    if (io) {
-      const passengerRoomId = ride.passengerId?._id || ride.passengerId;
-      if (passengerRoomId) {
-        io.to(passengerRoomId.toString()).emit("ride:arrived", {
-          message: "Your captain has arrived at the pickup location.",
-          ride: { _id: ride._id, status: ride.status }
-        });
-      }
-    }
+    emitToPassenger(req, ride, "ride:arrived", {
+      message: "Your captain has arrived at the pickup location.",
+      ride: { _id: ride._id, status: ride.status }
+    });
 
     return res.status(200).json({ success: true, message: "Arrived at pickup", ride });
   } catch (err) {
@@ -221,8 +249,27 @@ exports.startRide = async (req, res) => {
     return res.status(401).json({ success: false, message: "Unauthorized." });
   }
 
-  if (!mongoose.isValidObjectId(rideId) || otp === undefined || otp === null || otp === "") {
-    return res.status(400).json({ success: false, message: "rideId and otp are required." });
+  const otpStr = otp === undefined || otp === null ? "" : String(otp).trim();
+  if (!mongoose.isValidObjectId(rideId) || !/^\d{6}$/.test(otpStr)) {
+    return res.status(400).json({ success: false, message: "rideId and a 6-digit otp are required." });
+  }
+
+  // Brute-force guard: a 6-digit OTP with unlimited guesses can be found by any
+  // captain assigned to the ride. Count attempts per ride+captain (per captain so a
+  // different captain can't lock the real one out). Fails open if Redis is down.
+  const attemptsKey = `otp:attempts:${rideId}:${captainUser._id}`;
+  try {
+    const attempts = await redis.incr(attemptsKey);
+    if (attempts === 1) await redis.expire(attemptsKey, OTP_LOCK_SECONDS);
+    if (attempts > MAX_OTP_ATTEMPTS) {
+      return res.status(429).json({
+        success: false,
+        code: "OTP_ATTEMPTS_EXCEEDED",
+        message: `Too many OTP attempts. Try again in ${Math.round(OTP_LOCK_SECONDS / 60)} minutes.`
+      });
+    }
+  } catch (redisErr) {
+    console.error("OTP attempt counter unavailable:", redisErr.message);
   }
 
   try {
@@ -233,11 +280,15 @@ exports.startRide = async (req, res) => {
         _id: rideId,
         captainId: captainUser._id,
         status: { $in: ["ACCEPTED", "ARRIVED"] },
-        otp: String(otp).trim()
+        otp: otpStr
       },
       { $set: { status: "ONGOING" } },
       { new: true }
-    ).populate("passengerId", "_id");
+    );
+
+    if (ride) {
+      redis.del(attemptsKey).catch(() => {});
+    }
 
     if (!ride) {
       const existing = await Ride.findOne({ _id: rideId, captainId: captainUser._id });
@@ -254,16 +305,10 @@ exports.startRide = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid OTP." });
     }
 
-    const io = req.app.get("io");
-    if (io) {
-      const passengerRoomId = ride.passengerId?._id || ride.passengerId;
-      if (passengerRoomId) {
-        io.to(passengerRoomId.toString()).emit("ride:started", {
-          message: "Your ride has started. Have a safe journey!",
-          ride: ride
-        });
-      }
-    }
+    emitToPassenger(req, ride, "ride:started", {
+      message: "Your ride has started. Have a safe journey!",
+      ride
+    });
 
     return res.status(200).json({ success: true, message: "Ride started successfully", ride });
   } catch (err) {
@@ -290,7 +335,7 @@ exports.endRide = async (req, res) => {
       { _id: rideId, captainId: captainUser._id, status: "ONGOING" },
       { $set: { status: "COMPLETED" } },
       { new: true }
-    ).populate("passengerId", "_id");
+    );
 
     if (!ride) {
       const existing = await Ride.findOne({ _id: rideId, captainId: captainUser._id });
@@ -304,16 +349,12 @@ exports.endRide = async (req, res) => {
       return res.status(409).json({ success: false, message: `Ride is not ongoing (status: ${existing.status}).` });
     }
 
-    const io = req.app.get("io");
-    if (io) {
-      const passengerRoomId = ride.passengerId?._id || ride.passengerId;
-      if (passengerRoomId) {
-        io.to(passengerRoomId.toString()).emit("ride:completed", {
-          message: "Your ride has been completed. Thank you for riding with us!",
-          ride: { _id: ride._id, status: ride.status }
-        });
-      }
-    }
+    emitToPassenger(req, ride, "ride:completed", {
+      message: "Your ride has been completed. Thank you for riding with us!",
+      ride: { _id: ride._id, status: ride.status }
+    });
+    // Ride is over: stop relaying location updates through its room.
+    rideService.closeRideRoom(ride._id, req.app.get("io"));
 
     return res.status(200).json({ success: true, message: "Ride completed successfully", ride });
   } catch (err) {
@@ -323,8 +364,7 @@ exports.endRide = async (req, res) => {
 
 exports.getCaptainActiveRide = async (req, res, next) => {
     try {
-        const captainId = req.captain._id || req.user._id;
-        const rideService = require('../services/ride.service');
+        const captainId = req.captain._id;
         const ride = await rideService.getCaptainActiveRide(captainId);
 
         return res.status(200).json({
@@ -339,8 +379,7 @@ exports.getCaptainActiveRide = async (req, res, next) => {
 
 exports.getCaptainRideHistory = async (req, res, next) => {
     try {
-        const captainId = req.captain._id || req.user._id;
-        const Ride = require("../models/ride.model");
+        const captainId = req.captain._id;
         const history = await Ride.find({ captainId: captainId })
             .populate('passengerId', 'firstname lastname phone')
             .sort({ createdAt: -1 });

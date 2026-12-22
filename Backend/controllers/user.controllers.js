@@ -1,5 +1,6 @@
 const BlackListTokenModel = require('../models/Blacklisttoken.modle');
 const userModel=require('../models/user.model')
+const Ride = require('../models/ride.model')
 exports.registeruser=async(req,res)=>{
     const{email,password,firstname,lastname}=req.body;
 if(!email||!password||!firstname){
@@ -30,6 +31,11 @@ res.status(201).json({
 }
 catch(err){
     console.log("error occur in routed",err)
+    // Without a response here the client request hangs until it times out.
+    if (err?.code === 11000) {
+        return res.status(409).json("user already exists")
+    }
+    return res.status(500).json({ message: "Internal server error during registration." })
 }
 }
 
@@ -120,6 +126,18 @@ exports.updatePassword = async (req, res, next) => {
 
 exports.deleteAccount = async (req, res, next) => {
     try {
+        // Deleting mid-ride would leave the captain assigned to a ride whose passenger
+        // no longer exists.
+        const activeRide = await Ride.exists({
+            passengerId: req.user._id,
+            status: { $in: Ride.ACTIVE_STATUSES }
+        });
+        if (activeRide) {
+            return res.status(409).json({
+                success: false,
+                message: "Cancel or finish your current ride before deleting your account."
+            });
+        }
         await userModel.findByIdAndDelete(req.user._id);
         res.clearCookie("token");
         res.status(200).json({ success: true, message: "Account deleted successfully" });

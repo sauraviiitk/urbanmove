@@ -204,6 +204,31 @@ const Dashboard = ({ isOnline, setIsOnline }) => {
     };
   }, []);
 
+  // While on a trip: (re)join its room for live location (the server checks this
+  // captain is assigned to it), and drop the trip if the passenger cancels it.
+  const activeTripId = activeTrip?._id || activeTrip?.rideId;
+  useEffect(() => {
+    if (!activeTripId) return;
+
+    const joinTripRoom = () => socket.emit("join:room", { roomId: activeTripId });
+    if (socket.connected) joinTripRoom();
+    socket.on("connect", joinTripRoom);
+
+    const onTripCancelled = (data) => {
+      if (data && String(data.rideId) === String(activeTripId)) {
+        alert(data.message || "The passenger cancelled this ride.");
+        setActiveTrip(null);
+        setOtp("");
+      }
+    };
+    socket.on("ride:cancelled", onTripCancelled);
+
+    return () => {
+      socket.off("connect", joinTripRoom);
+      socket.off("ride:cancelled", onTripCancelled);
+    };
+  }, [activeTripId]);
+
   const acceptRide = async () => {
     if (!incomingRide) return;
     
@@ -215,8 +240,6 @@ const Dashboard = ({ isOnline, setIsOnline }) => {
     const baseUrl = import.meta.env.VITE_API_URL || '';
 
     try {
-      socket.emit("ride:accept", { rideId: targetRideId });
-
       const res = await fetch(`${baseUrl}/api/ride/accept`, {
         method: "POST",
         headers: {
@@ -231,7 +254,7 @@ const Dashboard = ({ isOnline, setIsOnline }) => {
       
       try {
         data = JSON.parse(responseText);
-      } catch (e) {
+      } catch {
         throw new Error(`Server returned HTML/Invalid response (${res.status}). Verify your backend is running.`);
       }
 
