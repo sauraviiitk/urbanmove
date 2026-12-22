@@ -276,6 +276,28 @@ leave a ride in an inconsistent state, for example:
 
 When the update matches nothing, the ride is re-read only to choose the right error.
 
+### One active ride per passenger
+
+Rides carry an `isActive` flag (true for `PENDING`/`ACCEPTED`/`ARRIVED`/`ONGOING`),
+kept in sync with `status` by model hooks on `save` and `findOneAndUpdate`/`updateOne`/`updateMany`.
+A unique partial index `one_active_ride_per_passenger` on `{ passengerId }` where
+`isActive: true` lets MongoDB reject a second active ride, even when two `/request`
+calls arrive at the same moment. The duplicate-key error is returned as
+`409 USER_HAS_ACTIVE_RIDE`.
+
+### One active ride per captain
+
+A second unique partial index, `one_active_ride_per_captain`, on `{ captainId }` where
+`isActive: true` and `captainId` is an ObjectId (which skips unassigned `PENDING` rides),
+stops a captain from being assigned two rides at once, for example by tapping accept on
+two requests at the same moment. `/accept` returns `409` with
+`code: "CAPTAIN_HAS_ACTIVE_RIDE"`. The losing ride stays `PENDING` and its Redis lock is
+released so another captain can take it. The lock is only released by the request that
+holds it.
+
+Note: rides created before these changes have no `isActive` field, so the index doesn't
+cover them. The status checks in `/request` and `/accept` still block those passengers and captains.
+
 ### Idempotent retries
 
 | Request | Already in target state | Response |

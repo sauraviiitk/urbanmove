@@ -28,9 +28,27 @@ exports.acceptRide = async (req, res) => {
     return res.status(400).json({ success: false, message: "Ride identifier is missing." });
   }
 
+  if (!mongoose.isValidObjectId(rideId)) {
+    return res.status(400).json({ success: false, message: "Invalid ride identifier." });
+  }
+
   const lockKey = `lock:ride:${rideId}`;
+  let lockAcquired = false;
 
   try {
+    // Fast-path friendly error; the unique index on captainId is the real guarantee.
+    const busy = await Ride.exists({
+      captainId,
+      status: { $in: ["ACCEPTED", "ARRIVED", "ONGOING"] }
+    });
+    if (busy) {
+      return res.status(409).json({
+        success: false,
+        code: "CAPTAIN_HAS_ACTIVE_RIDE",
+        message: "You already have an active ride. Complete it before accepting another."
+      });
+    }
+
     const acquireLock = await redis.set(lockKey, captainId.toString(), "NX", "EX", 15);
 
     if (!acquireLock) {
@@ -40,6 +58,7 @@ exports.acceptRide = async (req, res) => {
         message: "Too slow! Another captain has already accepted this ride request."
       });
     }
+    lockAcquired = true;
 
     const updatedRide = await Ride.findOneAndUpdate(
       { 
@@ -129,8 +148,22 @@ exports.acceptRide = async (req, res) => {
     });
 
   } catch (error) {
+    // Release the ride lock so another captain can take this ride, but only if this
+    // request holds it; otherwise we'd delete another captain's lock.
+    if (lockAcquired) {
+      try { await redis.del(lockKey); } catch (_) {}
+    }
+
+    // Captain accepted another ride concurrently; the unique index rejected this one.
+    if (error?.code === 11000 && error.keyPattern?.captainId) {
+      return res.status(409).json({
+        success: false,
+        code: "CAPTAIN_HAS_ACTIVE_RIDE",
+        message: "You already have an active ride. Complete it before accepting another."
+      });
+    }
+
     console.error("Critical exception inside Ride Acceptance Pipeline:", error.message);
-    try { await redis.del(lockKey); } catch (_) {}
     return res.status(500).json({ success: false, error: error.message });
   }
 };

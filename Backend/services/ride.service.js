@@ -13,9 +13,11 @@ exports.createRide = async ({
   destination,
   clientRequestId,
 }) => {
+  // Fast-path check for a friendly error. The real guarantee is the unique partial
+  // index on the model, which also catches concurrent requests (see catch below).
   const existingActiveRide = await Ride.findOne({
     passengerId,
-    status: { $in: ["PENDING", "ACCEPTED", "ONGOING"] }
+    status: { $in: Ride.ACTIVE_STATUSES }
   });
 
   if (existingActiveRide) {
@@ -43,17 +45,26 @@ const crypto = require("crypto");
   
   const otp = crypto.randomInt(100000, 999999).toString();
 
-  const ride = await Ride.create({
-    passengerId,
-    pickup,
-    destination,
-    distanceKm,
-    durationMin,
-    fare,
-    otp,
-    status: "PENDING",
-    clientRequestId
-  });
+  let ride;
+  try {
+    ride = await Ride.create({
+      passengerId,
+      pickup,
+      destination,
+      distanceKm,
+      durationMin,
+      fare,
+      otp,
+      status: "PENDING",
+      clientRequestId
+    });
+  } catch (err) {
+    // A concurrent request created an active ride between our check and this insert.
+    if (err?.code === 11000 && err.keyPattern?.passengerId) {
+      throw new Error("USER_HAS_ACTIVE_RIDE");
+    }
+    throw err;
+  }
 
   const nearbyCaptains = await captainService.findNearbyCaptains(pickup.lat, pickup.lng);
   console.log("Nearby Captains matched in spatial index:", nearbyCaptains);
