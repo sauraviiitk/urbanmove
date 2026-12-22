@@ -49,6 +49,11 @@ const rideSchema = new mongoose.Schema({
         type: Number,
         required: true
     },
+    // Why a CANCELLED ride was cancelled.
+    cancelReason: {
+        type: String,
+        enum: ['PASSENGER', 'NO_CAPTAIN_FOUND']
+    },
     // true while the ride is in progress (any non-terminal status). Kept in sync with
     // `status` by the hooks below; backs the one-active-ride-per-passenger index.
     isActive: {
@@ -83,6 +88,9 @@ rideSchema.index(
         name: 'one_active_ride_per_captain'
     }
 );
+
+// Supports the stale-PENDING sweep: { status: 'PENDING', createdAt: { $lt: cutoff } }.
+rideSchema.index({ status: 1, createdAt: 1 });
 
 // Keep isActive in sync whenever status is written, so no caller has to remember it.
 rideSchema.pre('save', function () {

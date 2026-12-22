@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const Ride = require("../models/ride.model");
 const redis = require("../config/redis.config");
+const rideService = require("../services/ride.service");
 
 const CAPTAIN_ACTIVE_STATUSES = ["ACCEPTED", "ARRIVED", "ONGOING"];
 
@@ -96,9 +97,12 @@ exports.acceptRide = async (req, res) => {
     lockAcquired = true;
 
     updatedRide = await Ride.findOneAndUpdate(
-      { 
-        _id: rideId, 
-        status: "PENDING" 
+      {
+        _id: rideId,
+        status: "PENDING",
+        // A request past its timeout is dead even if the sweeper hasn't reached it yet;
+        // otherwise a captain could accept a ride the passenger was just told expired.
+        createdAt: { $gte: rideService.pendingCutoff() }
       },
       {
         $set: {

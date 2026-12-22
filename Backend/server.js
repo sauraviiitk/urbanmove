@@ -57,6 +57,9 @@ app.get("/", (req, res) => {
 const io = initsocket(server);
 app.set("io", io);
 
+// Expire ride requests that no captain accepted in time.
+require('./services/ride.service').startPendingRideSweeper();
+
 // Routes
 app.use('/api/user', userrouter);
 app.use('/api/captain', captainrouter);

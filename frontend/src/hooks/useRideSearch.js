@@ -6,6 +6,13 @@ const getToken = () =>
 
 const baseUrl = import.meta.env.VITE_API_URL || "";
 
+// Unique id per ride request, so a cancel can target a request whose ride id we
+// don't know yet (the POST is still in flight).
+const newRequestId = () =>
+  typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 export default function useRideSearch({
   pickupCoords,
   dropoffCoords,
@@ -18,6 +25,7 @@ export default function useRideSearch({
   const [existingRide, setExistingRide] = useState(null);
 
   const abortControllerRef = useRef(null);
+  const requestIdRef = useRef(null);
 
   // Clean up in-flight requests on unmount
   useEffect(() => {
@@ -35,7 +43,20 @@ export default function useRideSearch({
 
       setSearching(false);
       setPendingRideId(null);
+      requestIdRef.current = null;
       setActiveRide(payload.ride);
+    };
+
+    // Server timed out the request because no captain accepted it.
+    const handleRideExpired = (payload) => {
+      console.log("RIDE REQUEST EXPIRED:", payload);
+      setSearching(false);
+      setPendingRideId(null);
+      requestIdRef.current = null;
+      setExistingRide((prev) =>
+        prev && String(prev._id) === String(payload?.rideId) ? null : prev
+      );
+      alert(payload?.message || "No captains accepted your request. Please try again.");
     };
 
     const handleRideArrived = (payload) => {
@@ -51,8 +72,10 @@ export default function useRideSearch({
     socket.on("ride:accepted", handleRideAccepted);
     socket.on("ride:arrived", handleRideArrived);
     socket.on("ride:started", handleRideStarted);
+    socket.on("ride:expired", handleRideExpired);
 
     return () => {
+      socket.off("ride:expired", handleRideExpired);
       socket.off("ride:accepted", handleRideAccepted);
       socket.off("ride:arrived", handleRideArrived);
       socket.off("ride:started", handleRideStarted);
@@ -83,6 +106,7 @@ export default function useRideSearch({
           setExistingRide(data.ride);
         } else if (
           data.ride.status === "ACCEPTED" ||
+          data.ride.status === "ARRIVED" ||
           data.ride.status === "ONGOING"
         ) {
           setActiveRide(data.ride);
@@ -186,6 +210,7 @@ export default function useRideSearch({
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    requestIdRef.current = null; // never cancel by a previous request's id
 
     try {
       setSearching(true);
@@ -207,7 +232,11 @@ export default function useRideSearch({
         return;
       }
 
+      const clientRequestId = newRequestId();
+      requestIdRef.current = clientRequestId;
+
       const requestPayload = {
+        clientRequestId,
         pickup: {
           lat: Number(pickupCoords.lat),
           lng: Number(pickupCoords.lng),
@@ -277,13 +306,24 @@ export default function useRideSearch({
     setSearching(false);
 
     const rideIdToCancel = pendingRideId;
+    const requestIdToCancel = requestIdRef.current;
     setPendingRideId(null);
+    requestIdRef.current = null;
 
-    if (rideIdToCancel) {
+    // If the ride id isn't known yet (the request was still in flight when we
+    // aborted it), cancel by request id: the server cancels the ride whether it
+    // has already been created or is created afterwards.
+    const cancelUrl = rideIdToCancel
+      ? `${baseUrl}/api/ride/cancel/${rideIdToCancel}`
+      : requestIdToCancel
+      ? `${baseUrl}/api/ride/cancel-by-request/${encodeURIComponent(requestIdToCancel)}`
+      : null;
+
+    if (cancelUrl) {
       try {
         const token = getToken();
         const res = await fetch(
-          `${baseUrl}/api/ride/cancel/${rideIdToCancel}`,
+          cancelUrl,
           {
             method: "POST",
             headers: {

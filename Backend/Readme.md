@@ -90,6 +90,8 @@ Required environment variables (create `.env` in `Backend`):
 MONGO_URI=your_mongodb_connection_string
 JWT_SECRET=your_jwt_secret
 PORT=5000
+# optional: seconds before an unaccepted ride request expires (default 120)
+PENDING_RIDE_TIMEOUT_SEC=120
 ```
 
 Use a strong, unpredictable value for `JWT_SECRET` in production.
@@ -297,6 +299,37 @@ holds it.
 
 Note: rides created before these changes have no `isActive` field, so the index doesn't
 cover them. The status checks in `/request` and `/accept` still block those passengers and captains.
+
+### Unanswered requests expire
+
+A `PENDING` ride that no captain accepts within `PENDING_RIDE_TIMEOUT_SEC` (default
+`120`) is cancelled with `cancelReason: "NO_CAPTAIN_FOUND"`, so it can't block the
+passenger forever. Three things enforce this:
+
+- **Sweeper:** `startPendingRideSweeper()` (started in `server.js`) runs every 15 s. Each
+  ride is expired with its own conditional update, so it's safe to run on several
+  servers and can't conflict with an accept.
+- **Lazy expiry:** `/request` and `/active` expire the passenger's own stale request
+  first, so they're never blocked waiting for the sweeper.
+- **Accept guard:** `/accept` only matches rides newer than the timeout, so a captain
+  can't take a request the passenger was just told expired.
+
+On expiry the passenger's room receives `ride:expired` (`{ rideId, message }`), and
+`ride:cancelled` is sent so captains drop the request card.
+
+Passenger cancels set `cancelReason: "PASSENGER"`.
+
+### Cancelling a request that's still in flight
+
+The client sends a `clientRequestId` (UUID) with `POST /api/ride/request`. If the user
+cancels before the response arrives, the client calls
+`POST /api/ride/cancel-by-request/:clientRequestId`. The server records the abort
+**before** looking for the ride, and `createRide` checks for it again **after** inserting.
+Whichever order the two requests run in, the ride ends up `CANCELLED` and never stays
+`PENDING`.
+
+The abort marker currently lives in process memory, so this only holds when both
+requests reach the same server instance.
 
 ### Idempotent retries
 

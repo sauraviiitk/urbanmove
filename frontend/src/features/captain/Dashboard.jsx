@@ -194,10 +194,13 @@ const Dashboard = ({ isOnline, setIsOnline }) => {
 
     socket.on("ride:request", onRideRequest);
     socket.on("ride:confirmed", onRideConfirmed);
+    // Passenger cancelled or the request expired: drop the offer card the same way.
+    socket.on("ride:cancelled", onRideConfirmed);
 
     return () => {
       socket.off("ride:request", onRideRequest);
       socket.off("ride:confirmed", onRideConfirmed);
+      socket.off("ride:cancelled", onRideConfirmed);
     };
   }, []);
 
